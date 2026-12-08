@@ -1,3 +1,4 @@
+import sys
 from abc import ABC, abstractmethod
 from enum import Enum, auto
 from typing import Callable, Set
@@ -739,6 +740,40 @@ class EvdevBackend(InputBackend):
         """
         pass
 
+def _prepare_pynput_for_macos():
+    """
+    Work around two macOS crashes in pynput's listener threads.
+
+    Must run on the main thread, before the first listener starts.
+    """
+    import contextlib
+    import glob
+    import os
+    import re
+
+    import HIServices
+    import pynput
+    import pynput.keyboard._darwin as darwin_keyboard
+    import Quartz
+    from pynput._util.darwin import keycode_context
+
+    # The keyboard listener reads the keyboard layout through the Text Input Sources API when
+    # its thread starts. macOS only allows that API on the main thread and kills the process
+    # with SIGTRAP otherwise (moses-palmer/pynput#511). The layout is plain bytes, so read it
+    # once here and hand the listener the cached copy.
+    with keycode_context() as context:
+        pass
+    darwin_keyboard.keycode_context = lambda: contextlib.nullcontext(context)
+
+    # pyobjc loads Quartz functions lazily on first use, and that lookup is not thread-safe.
+    # When the keyboard and mouse listener threads look up the same function at the same time,
+    # one of them gets a KeyError from pyobjc. Look up every name pynput uses here instead.
+    modules = {'Quartz': Quartz, 'HIServices': HIServices}
+    for path in glob.glob(os.path.join(os.path.dirname(pynput.__file__), '*', '*darwin*.py')):
+        with open(path) as f:
+            for module, name in set(re.findall(r'\b(Quartz|HIServices)\.(\w+)', f.read())):
+                getattr(modules[module], name, None)
+
 class PynputBackend(InputBackend):
     """
     Input backend implementation using the pynput library.
@@ -764,6 +799,8 @@ class PynputBackend(InputBackend):
     def start(self):
         """Start listening for keyboard and mouse events."""
         if self.keyboard is None or self.mouse is None:
+            if sys.platform == 'darwin':
+                _prepare_pynput_for_macos()
             from pynput import keyboard, mouse
             self.keyboard = keyboard
             self.mouse = mouse
@@ -812,7 +849,7 @@ class PynputBackend(InputBackend):
 
     def _create_key_map(self):
         """Create a mapping from pynput keys to our internal KeyCode enum."""
-        return {
+        key_map = {
             # Modifier keys
             self.keyboard.Key.ctrl_l: KeyCode.CTRL_LEFT,
             self.keyboard.Key.ctrl_r: KeyCode.CTRL_RIGHT,
@@ -891,17 +928,12 @@ class PynputBackend(InputBackend):
             self.keyboard.Key.tab: KeyCode.TAB,
             self.keyboard.Key.backspace: KeyCode.BACKSPACE,
             self.keyboard.Key.esc: KeyCode.ESC,
-            self.keyboard.Key.insert: KeyCode.INSERT,
             self.keyboard.Key.delete: KeyCode.DELETE,
             self.keyboard.Key.home: KeyCode.HOME,
             self.keyboard.Key.end: KeyCode.END,
             self.keyboard.Key.page_up: KeyCode.PAGE_UP,
             self.keyboard.Key.page_down: KeyCode.PAGE_DOWN,
             self.keyboard.Key.caps_lock: KeyCode.CAPS_LOCK,
-            self.keyboard.Key.num_lock: KeyCode.NUM_LOCK,
-            self.keyboard.Key.scroll_lock: KeyCode.SCROLL_LOCK,
-            self.keyboard.Key.pause: KeyCode.PAUSE,
-            self.keyboard.Key.print_screen: KeyCode.PRINT_SCREEN,
 
             # Arrow keys
             self.keyboard.Key.up: KeyCode.UP,
@@ -910,7 +942,6 @@ class PynputBackend(InputBackend):
             self.keyboard.Key.right: KeyCode.RIGHT,
 
             # Numpad keys
-            self.keyboard.Key.num_lock: KeyCode.NUM_LOCK,
             self.keyboard.KeyCode.from_vk(96): KeyCode.NUMPAD_0,
             self.keyboard.KeyCode.from_vk(97): KeyCode.NUMPAD_1,
             self.keyboard.KeyCode.from_vk(98): KeyCode.NUMPAD_2,
@@ -953,6 +984,20 @@ class PynputBackend(InputBackend):
             self.mouse.Button.right: KeyCode.MOUSE_RIGHT,
             self.mouse.Button.middle: KeyCode.MOUSE_MIDDLE,
         }
+
+        # pynput only defines these keys on some platforms (none of them exist on macOS)
+        optional_keys = {
+            'insert': KeyCode.INSERT,
+            'num_lock': KeyCode.NUM_LOCK,
+            'scroll_lock': KeyCode.SCROLL_LOCK,
+            'pause': KeyCode.PAUSE,
+            'print_screen': KeyCode.PRINT_SCREEN,
+        }
+        for name, key_code in optional_keys.items():
+            if hasattr(self.keyboard.Key, name):
+                key_map[getattr(self.keyboard.Key, name)] = key_code
+
+        return key_map
 
     def on_input_event(self, event):
         """
